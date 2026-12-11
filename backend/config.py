@@ -17,7 +17,7 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     # --- App ---
-    environment: str = "development"  # set to "production" on Render
+    environment: str = "production"  # set to "production" on Render
     log_level: str = "INFO"
 
     # --- Auth ---
