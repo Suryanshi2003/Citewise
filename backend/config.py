@@ -93,4 +93,5 @@ settings = Settings()
 if settings.is_production and (settings.secret_key in INSECURE_SECRETS or len(settings.secret_key) < 32):
     raise RuntimeError("SECRET_KEY must be set to a random string of 32+ characters in production.")
 
-
+# Make sure the log folder exists (on Render the filesystem starts empty).
+Path(settings.log_dir).mkdir(parents=True, exist_ok=True)
