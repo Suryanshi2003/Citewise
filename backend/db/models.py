@@ -1,9 +1,11 @@
 import uuid
 from datetime import datetime, timezone
 
+from pgvector.sqlalchemy import Vector
 from sqlalchemy import Column, String, Integer, Text, ForeignKey, DateTime, Boolean
 from sqlalchemy.orm import relationship
 
+from config import settings
 from db.database import Base
 
 
@@ -68,9 +70,9 @@ class ChildChunk(Base):
     doc_id = Column(String, ForeignKey("documents.id"), nullable=False, index=True)
     page_num = Column(Integer, nullable=False)
     text = Column(Text, nullable=False)
-    # Position of this chunk's vector inside the FAISS IndexIDMap.
-    # This is what keeps FAISS and SQLite in sync.
-    faiss_index_pos = Column(Integer, unique=True, nullable=False, index=True)
+    # The embedding lives in the same row as the text, so the vector and its metadata
+    # can never get out of sync (this replaces the separate FAISS file + id mapping).
+    embedding = Column(Vector(settings.embedding_dim), nullable=False)
 
     document = relationship("Document", back_populates="child_chunks")
     parent_chunk = relationship("ParentChunk", back_populates="child_chunks")

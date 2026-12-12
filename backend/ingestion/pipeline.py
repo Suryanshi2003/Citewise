@@ -3,18 +3,17 @@ import threading
 from sqlalchemy.orm import Session
 
 from config import settings
-from db import crud
+from db import crud, models
 from ingestion.extractor import extract
 from ingestion.chunker import chunk_pages
 from logger import get_logger
 from retrieval.embeddings import embed_texts
-from retrieval.vector_store import vector_store
 from retrieval.bm25_store import bm25_store
 
 logger = get_logger(__name__)
 
-# Two uploads processed at the same moment could be handed the same FAISS ids.
-# This lock makes ingestion one-at-a-time (fine at this scale).
+# Embedding a document is heavy on a small server. This lock makes ingestion
+# one-at-a-time so two uploads can't compete for memory/CPU (fine at this scale).
 _ingest_lock = threading.Lock()
 
 
@@ -37,48 +36,39 @@ def ingest_document(db: Session, doc_id: str, file_path: str, filename: str):
 
             chunked = chunk_pages(pages)
 
-            all_child_texts: list[str] = []
-            all_child_meta: list[dict] = []  # parent_id, page_num — filled after parent insert
+            parents: list[dict] = []
+            child_texts: list[str] = []
+            child_meta: list[dict] = []  # parent_id, page_num — aligned with child_texts
 
             for entry in chunked:
-                parent = crud.create_parent_chunk(
-                    db, doc_id=doc_id, page_num=entry["page_num"], text=entry["parent_text"]
-                )
+                parent_id = models.gen_id()  # we make the id ourselves so children can point to it
+                parents.append({"id": parent_id, "page_num": entry["page_num"], "text": entry["parent_text"]})
                 for child_text in entry["children"]:
-                    all_child_texts.append(child_text)
-                    all_child_meta.append({"parent_id": parent.id, "page_num": entry["page_num"]})
+                    child_texts.append(child_text)
+                    child_meta.append({"parent_id": parent_id, "page_num": entry["page_num"]})
 
-            if not all_child_texts:
+            if not child_texts:
                 # e.g. a scanned PDF with no selectable text
                 logger.warning("Doc %s has no extractable text", doc_id)
                 crud.set_document_status(db, doc_id, status="failed", num_pages=len(pages))
                 return
 
             # Embed all child chunks in one batch call (far faster than one-by-one)
-            vectors = embed_texts(all_child_texts)
+            vectors = embed_texts(child_texts)
 
-            # Assign FAISS ids up front so SQLite rows and FAISS vectors are
-            # written with the same ids in the same pass.
-            next_pos = crud.get_next_faiss_pos(db)
-            faiss_ids = list(range(next_pos, next_pos + len(all_child_texts)))
+            children = [
+                {"parent_id": m["parent_id"], "page_num": m["page_num"], "text": t, "embedding": v}
+                for t, m, v in zip(child_texts, child_meta, vectors)
+            ]
 
-            for text, meta, faiss_id in zip(all_child_texts, all_child_meta, faiss_ids):
-                crud.create_child_chunk(
-                    db,
-                    parent_id=meta["parent_id"],
-                    doc_id=doc_id,
-                    page_num=meta["page_num"],
-                    text=text,
-                    faiss_index_pos=faiss_id,
-                )
-
-            vector_store.add(vectors, faiss_ids)
+            # One transaction: either every chunk (with its vector) is saved, or none.
+            crud.create_chunks(db, doc_id, parents, children)
 
             crud.set_document_status(db, doc_id, status="ready", num_pages=len(pages))
 
-            # Cheap at this scale — keeps BM25 corpus in sync with SQLite.
+            # Cheap at this scale — keeps the in-memory BM25 corpus in sync with the database.
             bm25_store.rebuild(db)
-            logger.info("Ingestion finished: doc=%s pages=%d chunks=%d", doc_id, len(pages), len(all_child_texts))
+            logger.info("Ingestion finished: doc=%s pages=%d chunks=%d", doc_id, len(pages), len(child_texts))
 
         except Exception:
             logger.exception("Ingestion failed: doc=%s", doc_id)

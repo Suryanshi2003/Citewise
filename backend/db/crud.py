@@ -86,75 +86,89 @@ def count_documents(db: Session, owner_id: str) -> int:
 
 
 def delete_document(db: Session, doc: models.Document):
-    db.delete(doc)  # cascades to parent/child chunks
+    db.delete(doc)  # cascades to parent/child chunks (and their vectors)
     db.commit()
 
 
 # ---------- Chunks ----------
 
-def create_parent_chunk(db: Session, doc_id: str, page_num: int, text: str) -> models.ParentChunk:
-    pc = models.ParentChunk(doc_id=doc_id, page_num=page_num, text=text)
-    db.add(pc)
+def create_chunks(db: Session, doc_id: str, parents: list[dict], children: list[dict]) -> None:
+    """
+    Saves all parent + child chunks of one document in a SINGLE transaction.
+    Why one commit: the database is remote now, so one commit per chunk would be very slow,
+    and if something fails halfway we want NO partial chunks left behind.
+
+    parents:  [{"id", "page_num", "text"}, ...]
+    children: [{"parent_id", "page_num", "text", "embedding"}, ...]
+    """
+    db.add_all([
+        models.ParentChunk(id=p["id"], doc_id=doc_id, page_num=p["page_num"], text=p["text"])
+        for p in parents
+    ])
+    db.flush()  # parents must exist before the children that point to them
+    db.add_all([
+        models.ChildChunk(
+            parent_id=c["parent_id"], doc_id=doc_id, page_num=c["page_num"],
+            text=c["text"], embedding=c["embedding"],
+        )
+        for c in children
+    ])
     db.commit()
-    db.refresh(pc)
-    return pc
 
 
-def create_child_chunk(db: Session, parent_id: str, doc_id: str, page_num: int,
-                       text: str, faiss_index_pos: int) -> models.ChildChunk:
-    cc = models.ChildChunk(
-        parent_id=parent_id, doc_id=doc_id, page_num=page_num,
-        text=text, faiss_index_pos=faiss_index_pos,
-    )
-    db.add(cc)
-    db.commit()
-    db.refresh(cc)
-    return cc
+def get_all_child_texts(db: Session):
+    """Used to (re)build the BM25 corpus. Loads only id + text (not the 384-number
+    embeddings, which BM25 doesn't need)."""
+    return db.execute(select(models.ChildChunk.id, models.ChildChunk.text)).all()
 
 
-def get_next_faiss_pos(db: Session) -> int:
-    """FAISS IndexIDMap ids must be unique ints. We just increment past the max used so far."""
-    max_pos = db.execute(select(func.max(models.ChildChunk.faiss_index_pos))).scalar()
-    return 0 if max_pos is None else max_pos + 1
-
-
-def get_child_chunks_by_faiss_pos(db: Session, positions: list[int]) -> dict[int, models.ChildChunk]:
-    if not positions:
+def get_child_chunks_by_ids(db: Session, ids: list[str]) -> dict[str, models.ChildChunk]:
+    if not ids:
         return {}
-    rows = db.execute(
-        select(models.ChildChunk).where(models.ChildChunk.faiss_index_pos.in_(positions))
-    ).scalars().all()
-    return {row.faiss_index_pos: row for row in rows}
-
-
-def get_all_child_chunks(db: Session):
-    """Used to (re)build the BM25 corpus."""
-    return db.execute(select(models.ChildChunk)).scalars().all()
+    rows = db.execute(select(models.ChildChunk).where(models.ChildChunk.id.in_(ids))).scalars().all()
+    return {row.id: row for row in rows}
 
 
 def get_parent_chunk(db: Session, parent_id: str) -> Optional[models.ParentChunk]:
     return db.get(models.ParentChunk, parent_id)
 
 
-def get_faiss_ids_for_user(db: Session, owner_id: str, author: Optional[str] = None,
-                           year: Optional[int] = None, topic: Optional[str] = None) -> list[int]:
-    """
-    FAISS ids of every searchable chunk this user is allowed to see, optionally
-    narrowed by author/year/topic. Retrieval ALWAYS goes through this, which is
-    what keeps users' documents private from each other.
-    """
-    stmt = (
-        select(models.ChildChunk.faiss_index_pos)
-        .join(models.Document, models.ChildChunk.doc_id == models.Document.id)
-        .where(models.Document.owner_id == owner_id, models.Document.status == "ready")
-    )
+def _apply_visibility(stmt, owner_id: str, author: Optional[str], year: Optional[int], topic: Optional[str]):
+    """The ONE place that decides which chunks a user may search: their own documents,
+    that are 'ready', matching the optional filters. Both vector search and BM25 go
+    through this, which is what keeps users' documents private from each other."""
+    stmt = stmt.where(models.Document.owner_id == owner_id, models.Document.status == "ready")
     if author:
         stmt = stmt.where(func.lower(models.Document.author) == author.lower())
     if year:
         stmt = stmt.where(models.Document.year == year)
     if topic:
         stmt = stmt.where(func.lower(models.Document.topic) == topic.lower())
+    return stmt
+
+
+def get_allowed_child_ids(db: Session, owner_id: str, author: Optional[str] = None,
+                          year: Optional[int] = None, topic: Optional[str] = None) -> list[str]:
+    """Ids of every chunk this user may search (used to restrict BM25)."""
+    stmt = select(models.ChildChunk.id).join(models.Document, models.ChildChunk.doc_id == models.Document.id)
+    stmt = _apply_visibility(stmt, owner_id, author, year, topic)
     return list(db.execute(stmt).scalars().all())
+
+
+def vector_search(db: Session, query_vec: list[float], owner_id: str, top_k: int,
+                  author: Optional[str] = None, year: Optional[int] = None,
+                  topic: Optional[str] = None) -> list[tuple[str, float]]:
+    """
+    Semantic search done by Postgres (pgvector). Returns [(child_id, cosine_distance), ...],
+    closest first. The filters are plain SQL WHERE clauses, so no over-fetching is needed.
+    (Distance: lower = more similar. RRF only uses the rank order, so that's fine.)
+    """
+    distance = models.ChildChunk.embedding.cosine_distance(query_vec)
+    stmt = select(models.ChildChunk.id, distance).join(
+        models.Document, models.ChildChunk.doc_id == models.Document.id
+    )
+    stmt = _apply_visibility(stmt, owner_id, author, year, topic).order_by(distance).limit(top_k)
+    return [(row[0], float(row[1])) for row in db.execute(stmt).all()]
 
 
 # ---------- Chat ----------
@@ -198,7 +212,7 @@ def delete_stale_empty_sessions(db: Session, user_id: str) -> None:
             models.ChatSession.user_id == user_id,
             models.ChatSession.title.is_(None),
             models.ChatSession.created_at < cutoff,
-        )
+            )
     )
     db.commit()
 

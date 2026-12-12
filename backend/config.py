@@ -1,10 +1,10 @@
 """
 Central configuration. Every value can be overridden with an environment
-variable (or a line in backend/.env), e.g. SECRET_KEY=... or DATA_DIR=/data.
+variable (or a line in backend/.env), e.g. SECRET_KEY=... or DATABASE_URL=...
 
-DATA_DIR is the ONE folder that holds everything that must survive a
-restart: the SQLite database, the FAISS index, uploaded files and logs.
-On Render you mount a persistent disk at /data and set DATA_DIR=/data.
+Users, documents and chats live in Supabase Postgres (DATABASE_URL) and uploaded
+files live in Supabase Storage (S3_*). DATA_DIR only holds the FAISS index and
+logs, and goes away once those move too.
 """
 from pathlib import Path
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -37,6 +37,14 @@ class Settings(BaseSettings):
 
     # --- Storage ---
     data_dir: str = str(BASE_DIR / "storage")
+    database_url: str = ""   # Supabase Session pooler connection string
+
+    # --- Supabase Storage (S3-compatible) for uploaded files ---
+    s3_endpoint: str = ""          # https://<project-ref>.storage.supabase.co/storage/v1/s3
+    s3_region: str = ""            # e.g. ap-south-1, shown on Supabase's S3 Connection page
+    s3_access_key_id: str = ""
+    s3_secret_access_key: str = ""
+    s3_bucket: str = "documents"
 
     # --- Chunking ---
     parent_chunk_size: int = 1500
@@ -59,20 +67,11 @@ class Settings(BaseSettings):
     auth_rate_limit_per_minute: int = 10
 
     # --- CORS: comma-separated list of frontend URLs ---
-    frontend_origins: str = "https://citewise-three.vercel.app/","http://localhost:4200/"
-
-    # Derived paths (all inside data_dir)
-    @property
-    def sqlite_path(self) -> str:
-        return str(Path(self.data_dir) / "citewise.db")
+    frontend_origins: str = "https://citewise-three.vercel.app,http://localhost:4200"
 
     @property
     def faiss_index_path(self) -> str:
         return str(Path(self.data_dir) / "faiss_index" / "index.faiss")
-
-    @property
-    def upload_dir(self) -> str:
-        return str(Path(self.data_dir) / "uploads")
 
     @property
     def log_dir(self) -> str:
@@ -94,6 +93,4 @@ settings = Settings()
 if settings.is_production and (settings.secret_key in INSECURE_SECRETS or len(settings.secret_key) < 32):
     raise RuntimeError("SECRET_KEY must be set to a random string of 32+ characters in production.")
 
-# Ensure storage dirs exist at import time
-for _d in (settings.upload_dir, settings.log_dir, str(Path(settings.faiss_index_path).parent)):
-    Path(_d).mkdir(parents=True, exist_ok=True)
+

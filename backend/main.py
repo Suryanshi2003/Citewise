@@ -13,7 +13,6 @@ setup_logging()  # must run before the other modules start logging
 from db import crud  # noqa: E402
 from db.database import init_db, SessionLocal  # noqa: E402
 from retrieval.bm25_store import bm25_store  # noqa: E402
-from retrieval.vector_store import vector_store  # noqa: E402
 from routers import auth, chat, documents, eval as eval_router  # noqa: E402
 
 logger = get_logger(__name__)
@@ -22,7 +21,6 @@ logger = get_logger(__name__)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
-    vector_store.load_or_create()
     with SessionLocal() as db:
         stuck = crud.fail_stuck_documents(db)
         if stuck:
@@ -30,7 +28,7 @@ async def lifespan(app: FastAPI):
         bm25_store.rebuild(db)
     if not settings.google_api_key:
         logger.warning("GOOGLE_API_KEY is not set — chat answers will fail")
-    logger.info("CiteWise API started (environment=%s, data_dir=%s)", settings.environment, settings.data_dir)
+    logger.info("CiteWise API started (environment=%s)", settings.environment)
     yield
     logger.info("CiteWise API shutting down")
 
