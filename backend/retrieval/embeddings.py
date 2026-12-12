@@ -1,20 +1,32 @@
 """
-Embedding model wrapper. Uses LangChain's HuggingFaceEmbeddings so the
-rest of the app (retrievers, ensemble, etc.) can talk to it through the
-standard LangChain Embeddings interface.
+Embedding model wrapper, using FastEmbed (ONNX Runtime) instead of PyTorch.
+Same model as before (bge-small-en-v1.5, 384 dimensions), so vectors already
+stored in Postgres stay compatible. The model loads on first use, not at import,
+so server startup stays light.
 """
-from langchain_huggingface import HuggingFaceEmbeddings
+import threading
+
+from fastembed import TextEmbedding
+
 from config import settings
 
-embedding_model = HuggingFaceEmbeddings(
-    model_name=settings.embedding_model,
-    encode_kwargs={"normalize_embeddings": True},  # so inner product == cosine similarity
-)
+_model: TextEmbedding | None = None
+_lock = threading.Lock()
+
+
+def _get_model() -> TextEmbedding:
+    global _model
+    if _model is None:
+        with _lock:  # ingestion (background thread) and a chat request could both arrive first
+            if _model is None:
+                _model = TextEmbedding(model_name=settings.embedding_model)
+    return _model
 
 
 def embed_texts(texts: list[str]) -> list[list[float]]:
-    return embedding_model.embed_documents(texts)
+    # Small batches keep peak memory low on a small server.
+    return [v.tolist() for v in _get_model().embed(texts, batch_size=32)]
 
 
 def embed_query(text: str) -> list[float]:
-    return embedding_model.embed_query(text)
+    return next(iter(_get_model().embed([text]))).tolist()

@@ -32,7 +32,7 @@ class Settings(BaseSettings):
     google_api_key: str = ""          # Gemini key from aistudio.google.com
     gemini_model: str = "gemini-3.8-flash"
     embedding_model: str = "BAAI/bge-small-en-v1.5"
-    reranker_model: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+    reranker_model: str = "Xenova/ms-marco-MiniLM-L-6-v2"
     embedding_dim: int = 384  # bge-small-en-v1.5 output dim
 
     # --- Storage ---
